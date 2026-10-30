@@ -506,7 +506,10 @@ struct GeneralSettingsView: View {
             Section("Blur") {
                 LabeledContent("Amount") {
                     HStack {
-                        Slider(value: $settings.blurAmount, in: 0...100, step: 1)
+                        Slider(value: Binding(
+                            get: { settings.blurAmount },
+                            set: { settings.blurAmount = $0.rounded() }
+                        ), in: 0...100)
                         Text("\(Int(settings.blurAmount))%")
                             .monospacedDigit()
                             .frame(width: 40, alignment: .trailing)
