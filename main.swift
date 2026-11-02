@@ -912,6 +912,55 @@ private class DesktopWindow: NSWindow {
 // indexes into `slides`, which is rebuilt from the active image order.
 typealias Slide = [URL]
 
+// Main-thread-only LRU. Count decoded pixels rather than compressed file sizes.
+final class BlurCache {
+    struct Key: Hashable {
+        let slide: Slide
+        let width: CGFloat
+        let height: CGFloat
+        let scale: CGFloat
+        let sigma: Double
+    }
+
+    private let byteLimit: Int
+    private var entries: [Key: (image: NSImage, cost: Int)] = [:]
+    private var recency: [Key] = [] // least recently used first
+    private(set) var totalCost = 0
+
+    init(byteLimit: Int = 128 * 1024 * 1024) {
+        self.byteLimit = byteLimit
+    }
+
+    func image(for key: Key) -> NSImage? {
+        guard let entry = entries[key] else { return nil }
+        recency.removeAll { $0 == key }
+        recency.append(key)
+        return entry.image
+    }
+
+    func insert(_ image: NSImage, for key: Key) {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let cost = cg.bytesPerRow * cg.height
+        if let previous = entries.removeValue(forKey: key) { totalCost -= previous.cost }
+        recency.removeAll { $0 == key }
+        // An oversized render may still be displayed, but must not be retained here.
+        guard cost <= byteLimit else { return }
+        while totalCost > byteLimit - cost, let oldest = recency.first {
+            if let entry = entries.removeValue(forKey: oldest) { totalCost -= entry.cost }
+            recency.removeFirst()
+        }
+        entries[key] = (image, cost)
+        recency.append(key)
+        totalCost += cost
+    }
+
+    func removeAll() {
+        entries.removeAll()
+        recency.removeAll()
+        totalCost = 0
+    }
+}
+
 final class Display {
     let key: String
     var window: NSWindow?
@@ -935,7 +984,9 @@ class WallpaperController: NSObject, NSMenuDelegate {
     var blurEnabled = false
     private var blurAmount: Double
     var shuffleEnabled = true
-    var blurCache: [Slide: NSImage] = [:]
+    private let blurCache = BlurCache()
+    private let renderQueue = DispatchQueue(label: "wp.render", qos: .userInitiated,
+                                            autoreleaseFrequency: .workItem)
     var statusItem: NSStatusItem!
     var blurMenuItem: NSMenuItem!
     var shuffleMenuItem: NSMenuItem!
@@ -994,7 +1045,7 @@ class WallpaperController: NSObject, NSMenuDelegate {
         for url in removed { fputs("wp: not found: \(url.path)\n", stderr) }
         images.removeAll { removed.contains($0) }
         for url in removed { aspects.removeValue(forKey: url) }
-        blurCache = blurCache.filter { $0.key.allSatisfy { !removed.contains($0) } }
+        blurCache.removeAll()
         for display in displays.values {
             let slides = display.slides
             var showing: URL?
@@ -1015,9 +1066,9 @@ class WallpaperController: NSObject, NSMenuDelegate {
 
     lazy var ciContext: CIContext = {
         if let device = MTLCreateSystemDefaultDevice() {
-            return CIContext(mtlDevice: device)
+            return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
         }
-        return CIContext(options: [.useSoftwareRenderer: false])
+        return CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     }()
 
     init(images: [URL], settings: Settings, sourcesOverridden: Bool) {
@@ -1193,7 +1244,14 @@ class WallpaperController: NSObject, NSMenuDelegate {
                 continue
             }
 
-            if blurEnabled, let cached = blurCache[slide] {
+            let blur = blurEnabled
+            // 50% preserves the original blur strength (sigma 200).
+            let sigma = blurAmount * 4
+            let size = win.frame.size
+            let scale = win.backingScaleFactor
+            let cacheKey = BlurCache.Key(slide: slide, width: size.width, height: size.height,
+                                         scale: scale, sigma: sigma)
+            if blur, let cached = blurCache.image(for: cacheKey) {
                 let layer = win.contentView?.layer
                 layer?.add(fadeTransition(), forKey: "transition")
                 layer?.contents = cached
@@ -1203,12 +1261,9 @@ class WallpaperController: NSObject, NSMenuDelegate {
             // Compositing and blurring are too slow for the main thread.
             // Cycling or changing blur can finish renders out of order, so
             // only the display's latest render may replace its wallpaper.
-            let blur = blurEnabled
-            // 50% preserves the original blur strength (sigma 200).
-            let sigma = blurAmount * 4
-            let size = win.frame.size
-            let scale = win.backingScaleFactor
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak win, weak display] in
+            // Serialize expensive renders and drain their temporary ObjC objects
+            // after each work item, rather than overlapping full-size bitmaps.
+            renderQueue.async { [weak self, weak win, weak display] in
                 guard let self else { return }
                 let img = self.renderSlide(slide, size: size, scale: scale)
                 let out = img.flatMap { blur ? self.blurImage($0, sigma: sigma) : $0 }
@@ -1225,7 +1280,7 @@ class WallpaperController: NSObject, NSMenuDelegate {
                     guard let display, display.renderGeneration == generation,
                           self.blurEnabled == blur, !blur || self.blurAmount * 4 == sigma,
                           self.currentSlide(for: display) == slide else { return }
-                    if blur { self.blurCache[slide] = out }
+                    if blur { self.blurCache.insert(out, for: cacheKey) }
                     let layer = win?.contentView?.layer
                     layer?.add(self.fadeTransition(), forKey: "transition")
                     layer?.contents = out
