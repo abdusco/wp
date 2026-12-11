@@ -130,13 +130,50 @@ final class HTTPServer {
     }
 }
 
-func isDesktopClick(at loc: NSPoint) -> Bool {
-    guard let h = NSScreen.screens.first?.frame.height,
-          let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return true }
-    let pt = CGPoint(x: loc.x, y: h - loc.y)
-    return !list.contains {
-        ($0[kCGWindowLayer as String] as? Int) == 0 && ($0[kCGWindowBounds as String] as? [String: CGFloat]).map {
-            CGRect(x: $0["X"] ?? 0, y: $0["Y"] ?? 0, width: $0["Width"] ?? 0, height: $0["Height"] ?? 0).contains(pt)
-        } == true
+private func cgPoint(from loc: NSPoint) -> CGPoint? {
+    let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
+    guard let h = primary?.frame.height else { return nil }
+    return CGPoint(x: loc.x, y: h - loc.y)
+}
+
+func visibleWindowIDs() -> [CGWindowID] {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return []
     }
+    return list.compactMap { info in
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0,
+              (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              let id = info[kCGWindowNumber as String] as? CGWindowID else { return nil }
+        return id
+    }
+}
+
+func isDesktopClick(at loc: NSPoint) -> Bool {
+    guard let pt = cgPoint(from: loc),
+          let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return false }
+    let desktopIconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
+    let covered = list.contains { info in
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer > desktopIconLevel,
+              (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+        // Ignore Window Server's menu-bar shadow strip ("underbelly") just above desktop icons.
+        if layer < 0 && (info[kCGWindowOwnerName as String] as? String) == "Window Server" { return false }
+        let rect = CGRect(x: bounds["X"] ?? 0, y: bounds["Y"] ?? 0, width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0)
+        return rect.contains(pt)
+    }
+    guard !covered else { return false }
+
+    // If Accessibility is already granted (never prompting), verify the hit target is empty desktop, not an icon.
+    if AXIsProcessTrusted() {
+        var elem: AXUIElement?
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(pt.x), Float(pt.y), &elem) == .success,
+           let elem {
+            var role: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &role) == .success,
+               let roleName = role as? String, roleName != "AXScrollArea" {
+                return false
+            }
+        }
+    }
+    return true
 }

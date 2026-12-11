@@ -36,6 +36,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
     private let scanQueue = DispatchQueue(label: "wp.scan", qos: .userInitiated)
     private var scanGen = 0
     private var blurWork: DispatchWorkItem?
+    private var desktopClickWork: DispatchWorkItem?
     private var lastSourcePaths: [String]
 
     private var statusItem: NSStatusItem!
@@ -454,12 +455,27 @@ final class WallpaperController: NSObject, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, event.clickCount == 2,
+            guard let self else { return }
+            self.desktopClickWork?.cancel()
+            self.desktopClickWork = nil
+            guard event.clickCount == 2,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
                   NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else { return }
             let loc = NSEvent.mouseLocation
             guard self.connected.contains(where: { $0.window?.frame.contains(loc) ?? false }),
                   isDesktopClick(at: loc) else { return }
-            DispatchQueue.main.async { self.perform(.toggleBlur) }
+            let before = visibleWindowIDs()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let nowLoc = NSEvent.mouseLocation
+                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder",
+                      hypot(nowLoc.x - loc.x, nowLoc.y - loc.y) < 10,
+                      visibleWindowIDs() == before,
+                      isDesktopClick(at: loc) else { return }
+                self.perform(.toggleBlur)
+            }
+            self.desktopClickWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
         }
     }
 
