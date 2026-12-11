@@ -19,21 +19,19 @@ echo "Building for arch: $ARCH, version: $VERSION_CLEAN"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-sed "s/var version = \".*\"/var version = \"$VERSION_CLEAN\"/" main.swift > main.build.swift
+sed "s/var version = \".*\"/var version = \"$VERSION_CLEAN\"/" src/main.swift > "build/.staging-${ARCH}/main.swift"
 
-swiftc -target ${ARCH}-apple-macos13.0 -o "$APP/Contents/MacOS/wp" main.build.swift \
+swiftc -O -target ${ARCH}-apple-macos13.0 -o "$APP/Contents/MacOS/wp" \
+  "build/.staging-${ARCH}/main.swift" src/Images.swift src/Settings.swift src/Integrations.swift src/Controller.swift \
   -framework AppKit -framework Foundation -framework CoreImage -framework Metal -framework Network -framework ServiceManagement -framework SwiftUI
 
-rm main.build.swift
+rm "build/.staging-${ARCH}/main.swift"
 
 # Icon: render the SVG at every size iconutil expects.
 ICONSET="build/AppIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
-for size in 16 32 128 256 512; do
-  swift assets/render-icon.swift assets/icon.svg "$ICONSET/icon_${size}x${size}.png" $size
-  swift assets/render-icon.swift assets/icon.svg "$ICONSET/icon_${size}x${size}@2x.png" $((size * 2))
-done
+swift assets/render-icon.swift assets/icon.svg "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
