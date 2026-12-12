@@ -591,7 +591,8 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                 self.perform(.toggleBlur)
             }
             self.desktopClickWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+            // Give Finder a brief chance to open a double-clicked desktop item.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
         }
     }
 
