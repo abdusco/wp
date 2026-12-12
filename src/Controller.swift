@@ -14,6 +14,8 @@ final class Display {
     var shuffled: [URL]
     var slides: [Slide] = []
     var aspect: CGFloat?
+    var renderedSlide: Slide?
+    var renderedSigma: Double = 0
 
     init(key: String, shuffled: [URL]) {
         self.key = key
@@ -171,11 +173,53 @@ final class WallpaperController: NSObject, NSMenuDelegate {
 
     private func apply(_ cg: CGImage, to win: NSWindow?) {
         guard let layer = win?.contentView?.layer else { return }
+        layer.sublayers?.forEach { $0.removeFromSuperlayer() }
         let t = CATransition()
         t.duration = 0.6
         t.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         layer.add(t, forKey: "transition")
         layer.contents = cg
+    }
+
+    private func applyStack(_ frames: [CGImage], to display: Display, gen: Int) {
+        guard let base = display.window?.contentView?.layer else { return }
+        guard frames.count > 1 else {
+            if let last = frames.last { apply(last, to: display.window) }
+            return
+        }
+        base.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let count = frames.count
+        var overlays: [CALayer] = []
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak display, weak base] in
+            guard let display, display.renderGen == gen, let base else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            base.contents = frames.last
+            overlays.forEach { $0.removeFromSuperlayer() }
+            CATransaction.commit()
+        }
+        for (i, cg) in frames.enumerated() {
+            let sub = CALayer()
+            sub.frame = base.bounds
+            sub.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            sub.contentsGravity = .resizeAspectFill
+            sub.masksToBounds = true
+            sub.contents = cg
+            sub.opacity = 1
+            // Map segment boundaries through the inverse of cosine ease-in-out: t(p) = acos(1 - 2p) / pi.
+            let t0 = acos(1 - 2 * Double(i) / Double(count)) / .pi
+            let t1 = acos(1 - 2 * Double(i + 1) / Double(count)) / .pi
+            let anim = CAKeyframeAnimation(keyPath: "opacity")
+            anim.values = [0.0, 0.0, 1.0, 1.0]
+            anim.keyTimes = [0, NSNumber(value: t0), NSNumber(value: t1), 1]
+            anim.duration = 0.6
+            sub.add(anim, forKey: "blurStep")
+            base.addSublayer(sub)
+            overlays.append(sub)
+        }
+        CATransaction.commit()
     }
 
     private func updateImages(_ target: Display? = nil) {
@@ -192,13 +236,21 @@ final class WallpaperController: NSObject, NSMenuDelegate {
             let gen = display.renderGen
             guard let win = display.window else { continue }
             guard let slide = currentSlide(for: display) else {
+                win.contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
                 win.contentView?.layer?.contents = nil
+                display.renderedSlide = nil
                 continue
             }
             let sc = win.backingScaleFactor
             let px = CGSize(width: (win.frame.width * sc).rounded(), height: (win.frame.height * sc).rounded())
             let key = renderer.key(slide, px, sigma)
-            if let cached = renderer.cached(for: key) {
+            let stops = (display.renderedSlide == slide && display.renderedSigma != sigma)
+                ? blurStops(from: display.renderedSigma, to: sigma)
+                : [sigma]
+
+            if stops.count == 1, let cached = renderer.cached(for: key) {
+                display.renderedSlide = slide
+                display.renderedSigma = sigma
                 apply(cached, to: win)
                 prefetchNext(display, px, sigma, gen)
                 continue
@@ -206,7 +258,9 @@ final class WallpaperController: NSObject, NSMenuDelegate {
             let slideAspects = slide.map { aspects[$0] ?? 1 }
             renderQueue.async { [weak self, weak win, weak display] in
                 guard let self else { return }
-                let out = self.renderer.render(slide, aspects: slideAspects, pixelSize: px, sigma: sigma)
+                let frames: [CGImage]? = stops.count > 1
+                    ? self.renderer.renderStops(slide, aspects: slideAspects, pixelSize: px, sigmas: stops)
+                    : self.renderer.render(slide, aspects: slideAspects, pixelSize: px, sigma: sigma).map { [$0] }
                 DispatchQueue.main.async {
                     let missing = Set(slide.filter { !FileManager.default.fileExists(atPath: $0.path) })
                     if !missing.isEmpty {
@@ -214,10 +268,17 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                         self.updateImages()
                         return
                     }
-                    guard slide.allSatisfy({ self.images.contains($0) }), let out, let display, display.renderGen == gen,
+                    guard slide.allSatisfy({ self.images.contains($0) }), let frames, let finalImg = frames.last,
+                          let display, display.renderGen == gen,
                           (self.blurEnabled ? self.blurAmount * 4 : 0) == sigma, self.currentSlide(for: display) == slide else { return }
-                    self.renderer.store(out, for: key)
-                    self.apply(out, to: win)
+                    self.renderer.store(finalImg, for: key)
+                    display.renderedSlide = slide
+                    display.renderedSigma = sigma
+                    if frames.count > 1 {
+                        self.applyStack(frames, to: display, gen: gen)
+                    } else {
+                        self.apply(finalImg, to: win)
+                    }
                     self.prefetchNext(display, px, sigma, gen)
                 }
             }

@@ -79,6 +79,22 @@ func truncateFilename(_ name: String, maxLength: Int = 80) -> String {
         : String(name.prefix(maxLength))
 }
 
+// Geometrically spaced intermediate blur sigmas between `from` and `to` (excluding `from`).
+// Small deltas (e.g. 0 -> 10) return just `[to]` so no unnecessary stops are rendered.
+func blurStops(from: Double, to: Double) -> [Double] {
+    guard from != to else { return [to] }
+    let lo = min(from, to)
+    let hi = max(from, to)
+    let floor = max(lo, 10)
+    var mid: [Double] = []
+    var cur = hi / 2.5
+    while cur > floor && cur / max(lo, 1) >= 1.8 && mid.count < 4 {
+        mid.append(cur.rounded())
+        cur /= 2.5
+    }
+    return from < to ? mid.reversed() + [to] : mid + [to]
+}
+
 final class SlideRenderer {
     private let cacheByteLimit = 128 * 1024 * 1024
     private let cache: NSCache<NSString, CGImage> = {
@@ -118,6 +134,38 @@ final class SlideRenderer {
         let ci = CIImage(cgImage: cg)
         let blurred = ci.clampedToExtent()
             .applyingGaussianBlur(sigma: sigma * Double(blurScale))
+            .cropped(to: ci.extent)
+        return ciContext.createCGImage(blurred, from: ci.extent)
+    }
+
+    func renderStops(_ slide: Slide, aspects: [CGFloat], pixelSize: CGSize, sigmas: [Double]) -> [CGImage]? {
+        let sharpKey = key(slide, pixelSize, 0)
+        guard let sharp = cached(for: sharpKey) ?? render(slide, aspects: aspects, pixelSize: pixelSize, sigma: 0) else {
+            return nil
+        }
+        store(sharp, for: sharpKey)
+        var out: [CGImage] = []
+        out.reserveCapacity(sigmas.count)
+        for s in sigmas {
+            if s <= 0 {
+                out.append(sharp)
+            } else if let img = cached(for: key(slide, pixelSize, s)) ?? blur(sharp, sigma: s) {
+                out.append(img)
+            } else {
+                return nil
+            }
+        }
+        return out
+    }
+
+    private func blur(_ cg: CGImage, sigma: Double) -> CGImage? {
+        let scale: CGFloat = sigma > 8 ? CGFloat(max(1.0 / 16.0, 12.0 / sigma)) : 1.0
+        var ci = CIImage(cgImage: cg)
+        if scale < 1 {
+            ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        let blurred = ci.clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma * Double(scale))
             .cropped(to: ci.extent)
         return ciContext.createCGImage(blurred, from: ci.extent)
     }
