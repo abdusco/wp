@@ -6,6 +6,38 @@ import SwiftUI
 
 enum HTTPState: Equatable { case stopped, listening(UInt16), failed(String) }
 
+enum BlurTransitionSpeed: String, CaseIterable {
+    case fast, normal, slow
+
+    var title: String {
+        switch self {
+        case .fast: "Fast"
+        case .normal: "Normal"
+        case .slow: "Slow"
+        }
+    }
+
+    var duration: CFTimeInterval {
+        switch self {
+        case .fast: 0.3
+        case .normal: 0.6
+        case .slow: 1.0
+        }
+    }
+}
+
+enum BlurTransitionStyle: String, CaseIterable {
+    case instant, crossfade, focusPull
+
+    var title: String {
+        switch self {
+        case .instant: "Instant"
+        case .crossfade: "Crossfade"
+        case .focusPull: "Focus pull"
+        }
+    }
+}
+
 let autoCycleIntervals: [(label: String, seconds: TimeInterval)] = [
     ("5s", 5), ("10s", 10), ("30s", 30), ("1m", 60), ("5m", 300), ("15m", 900),
     ("30m", 1800), ("1h", 3600), ("2h", 7200), ("6h", 21600), ("12h", 43200), ("24h", 86400),
@@ -76,6 +108,12 @@ final class AppState: ObservableObject {
             onChange(.blurAmount)
         }
     }
+    @Published var blurTransitionSpeed: BlurTransitionSpeed {
+        didSet { d.set(blurTransitionSpeed.rawValue, forKey: "blurTransitionSpeed") }
+    }
+    @Published var blurTransitionStyle: BlurTransitionStyle {
+        didSet { d.set(blurTransitionStyle.rawValue, forKey: "blurTransitionStyle") }
+    }
     @Published var autoCycle: Bool {
         didSet {
             d.set(autoCycle, forKey: "autoCycle")
@@ -131,12 +169,17 @@ final class AppState: ObservableObject {
 
     init() {
         d.register(defaults: [
-            "autoBlurOnLock": true, "blurAmount": 50.0, "autoCycle": false,
-            "autoCycleInterval": 300.0, "httpEnabled": false, "httpPort": 9876,
+            "autoBlurOnLock": true, "blurAmount": 50.0,
+            "blurTransitionSpeed": BlurTransitionSpeed.normal.rawValue,
+            "blurTransitionStyle": BlurTransitionStyle.focusPull.rawValue,
+            "autoCycle": false, "autoCycleInterval": 300.0,
+            "httpEnabled": false, "httpPort": 9876,
         ])
         sources = d.data(forKey: "sources").flatMap { try? JSONDecoder().decode([Source].self, from: $0) } ?? []
         autoBlurOnLock = d.bool(forKey: "autoBlurOnLock")
         blurAmount = min(100, max(0, d.double(forKey: "blurAmount")))
+        blurTransitionSpeed = d.string(forKey: "blurTransitionSpeed").flatMap(BlurTransitionSpeed.init(rawValue:)) ?? .normal
+        blurTransitionStyle = d.string(forKey: "blurTransitionStyle").flatMap(BlurTransitionStyle.init(rawValue:)) ?? .focusPull
         autoCycle = d.bool(forKey: "autoCycle")
         autoCycleInterval = d.double(forKey: "autoCycleInterval")
         httpEnabled = d.bool(forKey: "httpEnabled")
@@ -183,6 +226,13 @@ struct GeneralSettingsView: View {
                         Text("\(Int(state.blurAmount))%").monospacedDigit().frame(width: 40, alignment: .trailing)
                     }
                 }
+                Picker("Transition style", selection: $state.blurTransitionStyle) {
+                    ForEach(BlurTransitionStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                Picker("Transition", selection: $state.blurTransitionSpeed) {
+                    ForEach(BlurTransitionSpeed.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .disabled(state.blurTransitionStyle == .instant)
                 Toggle("Blur when the screen locks or sleeps", isOn: $state.autoBlurOnLock)
             }
             Section("Auto Cycle") {
