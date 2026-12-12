@@ -171,20 +171,27 @@ final class WallpaperController: NSObject, NSMenuDelegate {
         updateImages()
     }
 
-    private func apply(_ cg: CGImage, to win: NSWindow?) {
+    private func apply(_ cg: CGImage, to win: NSWindow?, duration: CFTimeInterval = 0.6) {
         guard let layer = win?.contentView?.layer else { return }
         layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        if duration <= 0 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = cg
+            CATransaction.commit()
+            return
+        }
         let t = CATransition()
-        t.duration = 0.6
+        t.duration = duration
         t.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         layer.add(t, forKey: "transition")
         layer.contents = cg
     }
 
-    private func applyStack(_ frames: [CGImage], to display: Display, gen: Int) {
+    private func applyStack(_ frames: [CGImage], to display: Display, gen: Int, duration: CFTimeInterval) {
         guard let base = display.window?.contentView?.layer else { return }
-        guard frames.count > 1 else {
-            if let last = frames.last { apply(last, to: display.window) }
+        guard frames.count > 1, duration > 0 else {
+            if let last = frames.last { apply(last, to: display.window, duration: duration) }
             return
         }
         base.sublayers?.forEach { $0.removeFromSuperlayer() }
@@ -214,7 +221,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
             let anim = CAKeyframeAnimation(keyPath: "opacity")
             anim.values = [0.0, 0.0, 1.0, 1.0]
             anim.keyTimes = [0, NSNumber(value: t0), NSNumber(value: t1), 1]
-            anim.duration = 0.6
+            anim.duration = duration
             sub.add(anim, forKey: "blurStep")
             base.addSublayer(sub)
             overlays.append(sub)
@@ -244,14 +251,19 @@ final class WallpaperController: NSObject, NSMenuDelegate {
             let sc = win.backingScaleFactor
             let px = CGSize(width: (win.frame.width * sc).rounded(), height: (win.frame.height * sc).rounded())
             let key = renderer.key(slide, px, sigma)
-            let stops = (display.renderedSlide == slide && display.renderedSigma != sigma)
+            let isBlurChange = display.renderedSlide == slide && display.renderedSigma != sigma
+            let style = state.blurTransitionStyle
+            let duration: CFTimeInterval = isBlurChange
+                ? (style == .instant ? 0 : state.blurTransitionSpeed.duration)
+                : 0.6
+            let stops = (isBlurChange && style == .focusPull)
                 ? blurStops(from: display.renderedSigma, to: sigma)
                 : [sigma]
 
             if stops.count == 1, let cached = renderer.cached(for: key) {
                 display.renderedSlide = slide
                 display.renderedSigma = sigma
-                apply(cached, to: win)
+                apply(cached, to: win, duration: duration)
                 prefetchNext(display, px, sigma, gen)
                 continue
             }
@@ -275,9 +287,9 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                     display.renderedSlide = slide
                     display.renderedSigma = sigma
                     if frames.count > 1 {
-                        self.applyStack(frames, to: display, gen: gen)
+                        self.applyStack(frames, to: display, gen: gen, duration: duration)
                     } else {
-                        self.apply(finalImg, to: win)
+                        self.apply(finalImg, to: win, duration: duration)
                     }
                     self.prefetchNext(display, px, sigma, gen)
                 }
@@ -487,7 +499,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
             }
             let tabs = NSTabViewController()
             tabs.tabStyle = .toolbar
-            tabs.addTabViewItem(tab("General", "gearshape", 555, GeneralSettingsView(state: state, httpPortOverride: envPort)))
+            tabs.addTabViewItem(tab("General", "gearshape", 625, GeneralSettingsView(state: state, httpPortOverride: envPort)))
             tabs.addTabViewItem(tab("Sources", "folder", 400, SourcesSettingsView(state: state, overridden: sourcesOverridden)))
             tabs.addTabViewItem(tab("Hotkeys", "keyboard", 380, HotkeysSettingsView(state: state)))
             let win = NSWindow(contentViewController: tabs)
