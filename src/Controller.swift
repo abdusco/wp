@@ -6,6 +6,21 @@ private final class DesktopWindow: NSWindow {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
+private struct BlurTransition {
+    let from: Double
+    let to: Double
+    let duration: CFTimeInterval
+    let overlays: [CALayer]
+    var start: CFTimeInterval
+    var reversed = false
+
+    mutating func reverse(at now: CFTimeInterval) {
+        let elapsed = min(duration, max(0, now - start))
+        start = now - (duration - elapsed)
+        reversed.toggle()
+    }
+}
+
 final class Display {
     let key: String
     var window: NSWindow?
@@ -16,6 +31,7 @@ final class Display {
     var aspect: CGFloat?
     var renderedSlide: Slide?
     var renderedSigma: Double = 0
+    fileprivate var transition: BlurTransition?
 
     init(key: String, shuffled: [URL]) {
         self.key = key
@@ -166,6 +182,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
         for d in displays.values where !active.contains(d.key) {
             d.window?.orderOut(nil)
             d.window = nil
+            d.transition = nil
         }
         order = newOrder
         updateImages()
@@ -188,43 +205,67 @@ final class WallpaperController: NSObject, NSMenuDelegate {
         layer.contents = cg
     }
 
-    private func applyStack(_ frames: [CGImage], to display: Display, gen: Int, duration: CFTimeInterval) {
+    private func applyFrames(_ frames: [CGImage], to display: Display, slide: Slide, sigma: Double, duration: CFTimeInterval) {
+        let from = display.renderedSigma
+        let animateBlur = display.renderedSlide == slide && from != sigma && duration > 0
+        display.renderedSlide = slide
+        display.renderedSigma = sigma
+        display.transition = nil
         guard let base = display.window?.contentView?.layer else { return }
-        guard frames.count > 1, duration > 0 else {
+        guard animateBlur else {
             if let last = frames.last { apply(last, to: display.window, duration: duration) }
             return
         }
-        base.sublayers?.forEach { $0.removeFromSuperlayer() }
-        let count = frames.count
-        var overlays: [CALayer] = []
-
         CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak display, weak base] in
-            guard let display, display.renderGen == gen, let base else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            base.contents = frames.last
-            overlays.forEach { $0.removeFromSuperlayer() }
-            CATransaction.commit()
-        }
-        for (i, cg) in frames.enumerated() {
+        CATransaction.setDisableActions(true)
+        base.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let overlays = frames.map { cg in
             let sub = CALayer()
             sub.frame = base.bounds
             sub.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
             sub.contentsGravity = .resizeAspectFill
             sub.masksToBounds = true
             sub.contents = cg
-            sub.opacity = 1
+            base.addSublayer(sub)
+            return sub
+        }
+        play(BlurTransition(from: from, to: sigma, duration: duration, overlays: overlays,
+                            start: CACurrentMediaTime()), on: display, base: base)
+        CATransaction.commit()
+    }
+
+    private func play(_ transition: BlurTransition, on display: Display, base: CALayer) {
+        display.transition = transition
+        let gen = display.renderGen
+        let overlays = transition.overlays
+        let count = overlays.count
+        let reversed = transition.reversed
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [weak display, weak base] in
+            guard let display, display.renderGen == gen, let base else { return }
+            display.transition = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if !reversed { base.contents = overlays.last?.contents }
+            overlays.forEach { $0.removeFromSuperlayer() }
+            CATransaction.commit()
+        }
+        for (index, sub) in overlays.enumerated() {
+            // Mirror the timeline without changing the compositing order.
+            let i = reversed ? count - 1 - index : index
+            sub.opacity = reversed ? 0 : 1
             // Map segment boundaries through the inverse of cosine ease-in-out: t(p) = acos(1 - 2p) / pi.
             let t0 = acos(1 - 2 * Double(i) / Double(count)) / .pi
             let t1 = acos(1 - 2 * Double(i + 1) / Double(count)) / .pi
             let anim = CAKeyframeAnimation(keyPath: "opacity")
-            anim.values = [0.0, 0.0, 1.0, 1.0]
+            anim.values = reversed ? [1.0, 1.0, 0.0, 0.0] : [0.0, 0.0, 1.0, 1.0]
             anim.keyTimes = [0, NSNumber(value: t0), NSNumber(value: t1), 1]
-            anim.duration = duration
+            if count == 1 { anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut) }
+            anim.beginTime = sub.convertTime(transition.start, from: nil)
+            anim.duration = transition.duration
             sub.add(anim, forKey: "blurStep")
-            base.addSublayer(sub)
-            overlays.append(sub)
         }
         CATransaction.commit()
     }
@@ -246,6 +287,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                 win.contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
                 win.contentView?.layer?.contents = nil
                 display.renderedSlide = nil
+                display.transition = nil
                 continue
             }
             let sc = win.backingScaleFactor
@@ -253,6 +295,15 @@ final class WallpaperController: NSObject, NSMenuDelegate {
             let key = renderer.key(slide, px, sigma)
             let isBlurChange = display.renderedSlide == slide && display.renderedSigma != sigma
             let style = state.blurTransitionStyle
+            if isBlurChange, style != .instant, var transition = display.transition,
+               sigma == (transition.reversed ? transition.to : transition.from),
+               let base = win.contentView?.layer {
+                transition.reverse(at: CACurrentMediaTime())
+                display.renderedSigma = sigma
+                play(transition, on: display, base: base)
+                prefetchNext(display, px, sigma, gen)
+                continue
+            }
             let duration: CFTimeInterval = isBlurChange
                 ? (style == .instant ? 0 : state.blurTransitionSpeed.duration)
                 : 0.6
@@ -261,14 +312,12 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                 : [sigma]
 
             if stops.count == 1, let cached = renderer.cached(for: key) {
-                display.renderedSlide = slide
-                display.renderedSigma = sigma
-                apply(cached, to: win, duration: duration)
+                applyFrames([cached], to: display, slide: slide, sigma: sigma, duration: duration)
                 prefetchNext(display, px, sigma, gen)
                 continue
             }
             let slideAspects = slide.map { aspects[$0] ?? 1 }
-            renderQueue.async { [weak self, weak win, weak display] in
+            renderQueue.async { [weak self, weak display] in
                 guard let self else { return }
                 let frames: [CGImage]? = stops.count > 1
                     ? self.renderer.renderStops(slide, aspects: slideAspects, pixelSize: px, sigmas: stops)
@@ -284,13 +333,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                           let display, display.renderGen == gen,
                           (self.blurEnabled ? self.blurAmount * 4 : 0) == sigma, self.currentSlide(for: display) == slide else { return }
                     self.renderer.store(finalImg, for: key)
-                    display.renderedSlide = slide
-                    display.renderedSigma = sigma
-                    if frames.count > 1 {
-                        self.applyStack(frames, to: display, gen: gen, duration: duration)
-                    } else {
-                        self.apply(finalImg, to: win, duration: duration)
-                    }
+                    self.applyFrames(frames, to: display, slide: slide, sigma: sigma, duration: duration)
                     self.prefetchNext(display, px, sigma, gen)
                 }
             }
