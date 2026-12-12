@@ -160,14 +160,17 @@ final class SlideRenderer {
 
     private func blur(_ cg: CGImage, sigma: Double) -> CGImage? {
         let scale: CGFloat = sigma > 8 ? CGFloat(max(1.0 / 16.0, 12.0 / sigma)) : 1.0
-        var ci = CIImage(cgImage: cg)
+        let source = CIImage(cgImage: cg)
+        var bounds = source.extent
+        // Extend before resampling so fractional edge pixels never sample transparency.
+        var ci = source.clampedToExtent()
         if scale < 1 {
-            ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let transform = CGAffineTransform(scaleX: scale, y: scale)
+            bounds = bounds.applying(transform).integral
+            ci = ci.transformed(by: transform)
         }
-        let blurred = ci.clampedToExtent()
-            .applyingGaussianBlur(sigma: sigma * Double(scale))
-            .cropped(to: ci.extent)
-        return ciContext.createCGImage(blurred, from: ci.extent)
+        let blurred = ci.applyingGaussianBlur(sigma: sigma * Double(scale))
+        return ciContext.createCGImage(blurred, from: bounds)
     }
 
     private func thumb(_ src: CGImageSource, maxPx: CGFloat, sub: Int = 1) -> CGImage? {
