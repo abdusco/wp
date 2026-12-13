@@ -24,6 +24,17 @@ private struct BlurTransition {
 final class Display {
     let key: String
     var window: NSWindow?
+    var backdrops: [NSWindow] = []
+
+    func syncBackdrops() {
+        let base = window?.contentView?.layer?.contents
+        let image = transition?.reversed == false ? transition?.overlays.last?.contents : base
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for win in backdrops { win.contentView?.layer?.contents = image }
+        CATransaction.commit()
+    }
+
     var imageIndex = 0
     var renderGen = 0
     var shuffled: [URL]
@@ -177,15 +188,53 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                 win.orderFrontRegardless()
                 d.window = win
             }
+            for backdrop in d.backdrops { backdrop.setFrame(screen.frame, display: false) }
         }
         let active = Set(newOrder)
         for d in displays.values where !active.contains(d.key) {
             d.window?.orderOut(nil)
             d.window = nil
+            d.backdrops.forEach { $0.close() }
+            d.backdrops.removeAll()
             d.transition = nil
         }
         order = newOrder
+        spaceChanged()
         updateImages()
+    }
+
+    // Keyboard transitions can omit the all-Spaces window until the slide ends.
+    // Leave a copy of the rendered image in each visited desktop's window stack.
+    @objc private func spaceChanged() {
+        for d in connected {
+            guard let main = d.window else { continue }
+            let local = d.backdrops.filter(\.isOnActiveSpace)
+            if !local.isEmpty {
+                // Removing a Space can move its windows onto an existing desktop.
+                for extra in local.dropFirst() {
+                    extra.close()
+                    d.backdrops.removeAll { $0 === extra }
+                }
+                continue
+            }
+            let win = DesktopWindow(contentRect: main.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            win.level = NSWindow.Level(rawValue: main.level.rawValue - 1)
+            win.collectionBehavior = [.stationary, .ignoresCycle, .fullScreenNone]
+            win.ignoresMouseEvents = true
+            win.isReleasedWhenClosed = false
+            win.backgroundColor = .black
+            win.contentView?.wantsLayer = true
+            win.contentView?.layer?.contentsGravity = .resizeAspectFill
+            win.contentView?.layer?.masksToBounds = true
+            win.setFrame(main.frame, display: false)
+            d.backdrops.append(win)
+            d.syncBackdrops()
+            win.orderFrontRegardless()
+            if !win.isOnActiveSpace {
+                win.close()
+                d.backdrops.removeLast()
+            }
+        }
     }
 
     private func apply(_ cg: CGImage, to win: NSWindow?, duration: CFTimeInterval = 0.6) {
@@ -214,6 +263,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
         guard let base = display.window?.contentView?.layer else { return }
         guard animateBlur else {
             if let last = frames.last { apply(last, to: display.window, duration: duration) }
+            display.syncBackdrops()
             return
         }
         CATransaction.begin()
@@ -236,6 +286,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
 
     private func play(_ transition: BlurTransition, on display: Display, base: CALayer) {
         display.transition = transition
+        display.syncBackdrops()
         let gen = display.renderGen
         let overlays = transition.overlays
         let count = overlays.count
@@ -288,6 +339,7 @@ final class WallpaperController: NSObject, NSMenuDelegate {
                 win.contentView?.layer?.contents = nil
                 display.renderedSlide = nil
                 display.transition = nil
+                display.syncBackdrops()
                 continue
             }
             let sc = win.backingScaleFactor
@@ -562,6 +614,8 @@ final class WallpaperController: NSObject, NSMenuDelegate {
     }
 
     private func setupMonitors() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(openSettings), name: activateNotification, object: nil, suspensionBehavior: .deliverImmediately)
         DistributedNotificationCenter.default().addObserver(
